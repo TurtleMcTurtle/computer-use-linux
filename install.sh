@@ -576,6 +576,14 @@ EOF
 # Step 7: GNOME Shell extension (Wayland + GNOME only)
 # -----------------------------------------------------------------------------
 
+# metadata.json without the lines that hold only a name, description, url or
+# version-name string. GNOME Shell only displays their values. Any other
+# difference counts as a change: a line that also holds another field, or a
+# reformatted file.
+metadata_load_lines() {
+    grep -v -E '^[[:space:]]*"(name|description|url|version-name)"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"[[:space:]]*,?[[:space:]]*$' "$1" 2>/dev/null || true
+}
+
 install_gnome_extension() {
     log_section "Step 7/9 — GNOME Shell extension"
     if [[ ${SKIP_GNOME_EXT} -eq 1 ]]; then log_skip "--skip-gnome-extension"; return 0; fi
@@ -602,15 +610,22 @@ install_gnome_extension() {
     fi
 
     # Enabled extensions still need refreshed assets after an upgrade. GNOME
-    # keeps the loaded module until the session restarts.
+    # keeps the loaded module until the session restarts. It only displays
+    # the name, description, url and version-name values of metadata.json,
+    # so a change to those lines alone needs no new login.
     local extension_dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/${EXT_UUID}"
-    local was_enabled=0
+    local was_enabled=0 needs_login=1
     if gnome-extensions list --enabled 2>/dev/null | grep -qx "${EXT_UUID}"; then
         was_enabled=1
-        if cmp -s "${EXT_SRC_DIR}/extension.js" "${extension_dir}/extension.js" &&
-           cmp -s "${EXT_SRC_DIR}/metadata.json" "${extension_dir}/metadata.json"; then
-            log_ok "extension ${EXT_UUID} already enabled and up to date"
-            return 0
+        if cmp -s "${EXT_SRC_DIR}/extension.js" "${extension_dir}/extension.js"; then
+            if cmp -s "${EXT_SRC_DIR}/metadata.json" "${extension_dir}/metadata.json"; then
+                log_ok "extension ${EXT_UUID} already enabled and up to date"
+                return 0
+            fi
+            if cmp -s <(metadata_load_lines "${EXT_SRC_DIR}/metadata.json") \
+                      <(metadata_load_lines "${extension_dir}/metadata.json"); then
+                needs_login=0
+            fi
         fi
     fi
 
@@ -623,13 +638,26 @@ install_gnome_extension() {
     zipfile="$(find "${pack_dir}" -maxdepth 1 -name '*.shell-extension.zip' | head -n1)"
     [[ -f "${zipfile}" ]] || { log_fail "packed zip not produced"; rm -rf "${pack_dir}"; return 1; }
 
-    gnome-extensions install --force "${zipfile}" || { log_fail "gnome-extensions install failed"; rm -rf "${pack_dir}"; return 1; }
+    # gnome-extensions install unpacks into XDG_CACHE_HOME and renames the
+    # result into place after removing the installed copy. A cache on another
+    # filesystem fails that rename (EXDEV) and leaves no extension at all, so
+    # it unpacks next to the extensions directory instead.
+    local extensions_root="${extension_dir%/*}" stage_dir
+    mkdir -p "${extensions_root}" &&
+        stage_dir="$(mktemp -d "${extensions_root}/.${EXT_UUID}.stage.XXXXXX")" ||
+        { log_fail "could not create a staging directory in ${extensions_root}"; rm -rf "${pack_dir}"; return 1; }
+    XDG_CACHE_HOME="${stage_dir}" gnome-extensions install --force "${zipfile}" ||
+        { log_fail "gnome-extensions install failed"; rm -rf "${pack_dir}" "${stage_dir}"; return 1; }
     log_ok "extension installed (${zipfile##*/})"
-    rm -rf "${pack_dir}"
+    rm -rf "${pack_dir}" "${stage_dir}"
 
     if [[ ${was_enabled} -eq 1 ]]; then
         log_ok "enabled extension assets updated"
-        log_info "log out and back in to load the updated window control and activity indicator"
+        if [[ ${needs_login} -eq 1 ]]; then
+            log_info "log out and back in to load the updated window control and activity indicator"
+        else
+            log_info "only the extension's display metadata changed; no new login needed"
+        fi
         return 0
     fi
 

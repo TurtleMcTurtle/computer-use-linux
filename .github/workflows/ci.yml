@@ -63,7 +63,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config python3-gi dbus-daemon
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config python3-gi dbus-daemon gir1.2-gtk-3.0 at-spi2-core xvfb tmux screen openbox xterm xinput x11-utils wmctrl xdotool
       - run: XDG_CACHE_HOME="$RUNNER_TEMP/cul-test-cache" cargo test --locked --target ${{ matrix.target }} --no-fail-fast
 
   installer-shell:
@@ -164,6 +164,7 @@ jobs:
           COMPUTER_USE_LINUX_LOCAL_INDICATOR="$PWD/target/debug/computer-use-linux-indicator" \
             npm install --prefix "$prefix" -g .
           "$prefix/bin/computer-use-linux" --help
+      - run: npm run test:wrapper
       - run: npm run pack:check
 
   zod-schema:
@@ -216,6 +217,41 @@ jobs:
           COMPUTER_USE_LINUX_EXTENSION_PATH="$prefix/node_modules/@agent-sh/computer-use-linux/pi/extension/index.ts" \
           COMPUTER_USE_LINUX_USE_PACKAGED_BINARY=1 \
             npm test --prefix pi -- pi-integration.test.ts
+      - name: Smoke the Pi package installed without its install script
+        run: |
+          # npm 12 skips install scripts it was not told to allow. The
+          # extension must fetch the binary on first use.
+          prefix="$RUNNER_TEMP/pi-package-no-scripts"
+          package="$(npm pack --pack-destination "$RUNNER_TEMP" --silent)"
+          npm install --prefix "$prefix" "$RUNNER_TEMP/$package" --ignore-scripts --no-audit --no-fund
+          installed="$prefix/node_modules/@agent-sh/computer-use-linux"
+          test ! -e "$installed/npm/bin/computer-use-linux-linux-x64"
+          COMPUTER_USE_LINUX_LOCAL_BINARY="$PWD/target/debug/computer-use-linux" \
+          COMPUTER_USE_LINUX_LOCAL_COSMIC_HELPER="$PWD/target/debug/computer-use-linux-cosmic" \
+          COMPUTER_USE_LINUX_LOCAL_INDICATOR="$PWD/target/debug/computer-use-linux-indicator" \
+          COMPUTER_USE_LINUX_EXTENSION_PATH="$installed/pi/extension/index.ts" \
+          COMPUTER_USE_LINUX_USE_PACKAGED_BINARY=1 \
+            npm test --prefix pi -- pi-integration.test.ts
+          test -x "$installed/npm/bin/computer-use-linux-linux-x64"
+
+  # The release job builds musl only on tags; build it on every change too,
+  # so a musl-only compile, link or static-link break shows up before tagging.
+  musl-build:
+    name: musl build (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - name: Install zig and cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.0 cargo-zigbuild==0.24.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - run: cargo zigbuild --locked --target x86_64-unknown-linux-musl
+      - run: scripts/check_static_binaries.sh target/x86_64-unknown-linux-musl/debug
 
   release-binary:
     name: release artifact (${{ matrix.target }})
@@ -232,8 +268,12 @@ jobs:
       - npm-wrapper
       - pi-extension
       - zod-schema
+      - musl-build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # The publish jobs need this whole matrix; a musl failure must not hold
+    # back crates.io, npm or the gnu assets.
+    continue-on-error: ${{ endsWith(matrix.target, '-musl') }}
     permissions:
       contents: write
     strategy:
@@ -244,7 +284,17 @@ jobs:
             asset: computer-use-linux-x86_64-unknown-linux-gnu
           - target: aarch64-unknown-linux-gnu
             asset: computer-use-linux-aarch64-unknown-linux-gnu
-            cross: true
+          # Static builds for musl distributions such as Alpine, which cannot
+          # load the glibc builds.
+          - target: x86_64-unknown-linux-musl
+            asset: computer-use-linux-x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+            asset: computer-use-linux-aarch64-unknown-linux-musl
+    env:
+      # glibc of RHEL 8 and its rebuilds, the oldest common distribution
+      # still supported. Linking against the runner's glibc would raise the
+      # floor to whatever ubuntu-latest ships.
+      GLIBC_FLOOR: "2.28"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -253,19 +303,32 @@ jobs:
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
       - name: Install host deps
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-      - name: Install cross-compile deps
-        if: matrix.cross
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Configure cross linker
-        if: matrix.cross
+      - name: Install zig and cargo-zigbuild
         run: |
-          mkdir -p .cargo
-          cat >> .cargo/config.toml <<'EOF'
-          [target.aarch64-unknown-linux-gnu]
-          linker = "aarch64-linux-gnu-gcc"
-          EOF
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.0 cargo-zigbuild==0.24.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: |
+          target="${{ matrix.target }}"
+          # zigbuild pins the glibc version through a target suffix; musl has none.
+          case "$target" in *-gnu) target="$target.$GLIBC_FLOOR" ;; esac
+          cargo zigbuild --locked --release --target "$target"
+      - name: Check glibc floor
+        if: endsWith(matrix.target, '-gnu')
+        run: |
+          for bin in computer-use-linux computer-use-linux-cosmic computer-use-linux-indicator; do
+            path="target/${{ matrix.target }}/release/$bin"
+            max="$(objdump -T "$path" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
+            echo "$bin needs glibc $max"
+            if [ -z "$max" ] || [ "$(printf '%s\n%s\n' "$max" "$GLIBC_FLOOR" | sort -V | tail -n 1)" != "$GLIBC_FLOOR" ]; then
+              echo "::error::$bin needs glibc $max, above the $GLIBC_FLOOR floor"
+              exit 1
+            fi
+          done
+      - name: Check static linking
+        if: endsWith(matrix.target, '-musl')
+        run: scripts/check_static_binaries.sh target/${{ matrix.target }}/release
       - name: Stage artifact
         run: |
           mkdir -p dist
@@ -287,7 +350,23 @@ jobs:
             dist/computer-use-linux-cosmic-${{ matrix.target }}.sha256
             dist/computer-use-linux-indicator-${{ matrix.target }}
             dist/computer-use-linux-indicator-${{ matrix.target }}.sha256
-          generate_release_notes: true
+
+  # Both upload jobs above write to one release, so neither generates notes:
+  # each would append its own copy. This job sets them once, after both.
+  release-notes:
+    name: release notes
+    needs: [release-binary]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Write generated release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${GITHUB_REF_NAME}" --jq .body)"
+          gh release edit "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --notes "${notes}"
 
   publish-crate:
     name: publish crate
@@ -376,16 +455,17 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           test "v$version" = "$GITHUB_REF_NAME"
           # The registry can lag the publish job. Wait for the version to be
-          # visible, at most 10 tries 15s apart, then install once.
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+          # visible, at most 40 tries 15s apart (npm says processing "may take a
+          # few minutes"; v0.7.34 took more than 2.5), then install once.
+          for attempt in $(seq 1 40); do
             if npm view "${name}@${version}" version >/dev/null 2>&1; then
               break
             fi
-            if [ "$attempt" = 10 ]; then
-              echo "${name}@${version} is not visible on npm after 10 tries" >&2
+            if [ "$attempt" = 40 ]; then
+              echo "${name}@${version} is not visible on npm after 40 tries" >&2
               exit 1
             fi
-            echo "waiting for ${name}@${version} on npm (try ${attempt}/10)"
+            echo "waiting for ${name}@${version} on npm (try ${attempt}/40)"
             sleep 15
           done
           npm install --prefix "$RUNNER_TEMP/published" -g "${name}@${version}"

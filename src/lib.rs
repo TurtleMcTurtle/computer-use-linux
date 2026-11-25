@@ -1,37 +1,51 @@
 mod abs_pointer;
 mod accessibility_guard;
+mod agent_seat;
 #[path = "atspi_tree.rs"]
 mod atspi_tree_impl;
+mod background_input;
 mod cli;
 mod command_runner;
 mod cosmic_helper;
+mod devtools;
 mod diagnostics_cache;
 #[path = "diagnostics.rs"]
 mod diagnostics_impl;
 mod ei_input;
 mod gnome_extension;
+mod http_listen;
+mod hyprland_input;
 mod identity;
 pub mod indicator;
 mod keyboard_keymap;
+mod pixelflux;
 mod pointer_path;
 mod remote_desktop;
+mod repl;
+mod screenshot_file;
 #[path = "screenshot.rs"]
 mod screenshot_impl;
 mod server;
 mod terminal;
+#[cfg(test)]
+mod test_sockets;
+mod tree_encoding;
 mod tree_spill;
+mod virtual_pen;
 mod windowing;
 mod windows;
+mod wlr_outputs;
 mod x11_display;
 mod ydotool;
 
 pub mod atspi_tree {
     pub(crate) use crate::atspi_tree_impl::{
-        accessibility_chrome_context, focused_element_summary_in_app, list_accessible_apps,
-        object_ref_owner_pid, perform_action, perform_named_action, probe_focused_element,
-        set_element_value, snapshot_accessibility_tree, snapshot_limits, AccessibleAppSummary,
-        EditableTextSetOutcome, FocusProbe, FocusedElementSummary, ValueSetInvocation,
-        UNKNOWN_ROLE,
+        accessibility_chrome_context, element_role_states_actions, focus_element,
+        focused_element_summary_in_app, insert_text_at_focus, insert_text_into_element,
+        is_window_role, list_accessible_apps, object_ref_application_pid, object_ref_owner_pid,
+        perform_action, perform_named_action, probe_focused_element, set_element_value,
+        snapshot_accessibility_tree, snapshot_limits, AccessibleAppSummary, EditableTextSetOutcome,
+        FocusProbe, FocusedElementSummary, FocusedTextInsert, ValueSetInvocation, UNKNOWN_ROLE,
     };
     pub use crate::atspi_tree_impl::{
         snapshot_tree, AccessibilityAction, AccessibilityNode, AccessibilityText,

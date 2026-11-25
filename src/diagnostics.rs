@@ -1,6 +1,7 @@
 use crate::windowing::registry::{
     self, COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
-    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND, NIRI_BACKEND, X11_BACKEND,
+    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND, NIRI_BACKEND, UMBRIEL_BACKEND,
+    WLR_FOREIGN_TOPLEVEL_BACKEND, X11_BACKEND,
 };
 use crate::ydotool;
 use schemars::JsonSchema;
@@ -20,6 +21,8 @@ const DESKTOP_ENV_KEYS: &[&str] = &[
     "DESKTOP_SESSION",
     "DISPLAY",
     "HYPRLAND_INSTANCE_SIGNATURE",
+    "NIRI_SOCKET",
+    "UMBRIEL_SOCKET",
     "XAUTHORITY",
     "YDOTOOL_SOCKET",
     "XDG_SESSION_DESKTOP",
@@ -36,6 +39,8 @@ const FORCE_PORTAL_POINTER_ENV_KEYS: &[&str] = &["COMPUTER_USE_LINUX_FORCE_PORTA
 const PORTAL_DEVICE_KEYBOARD: u32 = 1;
 const PORTAL_DEVICE_POINTER: u32 = 2;
 const PORTAL_SOURCE_MONITOR: u32 = 1;
+/// ScreenCast version that added `AvailableCursorModes` and `cursor_mode`.
+const SCREENCAST_CURSOR_MODE_VERSION: u32 = 2;
 const REMOTE_DESKTOP_KEYBOARD_METHODS: &[&str] = &[
     "CreateSession",
     "SelectDevices",
@@ -85,6 +90,21 @@ pub struct CapabilityMap {
     pub accessibility: Vec<String>,
     /// Display/session isolation contexts the host can provide.
     pub isolation: Vec<String>,
+    /// Routes for type_text and press_key with delivery "background", which
+    /// leave the user's keyboard focus alone: at_spi (named elements),
+    /// devtools (a browser tab, when COMPUTER_USE_LINUX_DEVTOOLS names a
+    /// port), for terminals kitty, wezterm, tmux, screen and tiocsti, and
+    /// hyprland when Hyprland background mode is on, and
+    /// seat (a whole window through the agent's own keyboard focus).
+    pub background_input: Vec<String>,
+    /// The agent seat on this desktop: its route (x11-master,
+    /// sway-transient-seat or hyprland-send-key-state) and pointer support,
+    /// or the reason it has none.
+    pub background_seat: serde_json::Value,
+    /// Background click, drag and scroll on GNOME Wayland: a virtual pen
+    /// (gnome-pen or kwin-pen) and touchscreen (gnome-touch or kwin-touch) that leave the user's mouse
+    /// pointer where it is, with their limits, or the reason there is none.
+    pub background_pointer: serde_json::Value,
     /// The backend the tool will use by default for each selectable layer.
     pub preferred: PreferredBackends,
 }
@@ -110,6 +130,9 @@ pub struct PlatformReport {
     pub xdg_runtime_dir: Option<String>,
     pub gnome_shell_version: Check,
     pub gnome_screenshot: Check,
+    /// The DMS shell's `dms screenshot all` route, tried first on Umbriel
+    /// sessions because their portal captures one output.
+    pub dms_screenshot: Check,
     /// Native X11 display for the root-window screenshot route. Fails on
     /// Wayland sessions, including XWayland, by design.
     pub x11_display: Check,
@@ -119,6 +142,7 @@ pub struct PlatformReport {
 pub struct PortalReport {
     pub desktop_portal: Check,
     pub remote_desktop: Check,
+    pub remote_desktop_keyboard: Check,
     pub screencast: Check,
     pub screenshot: Check,
     pub input_capture: Check,
@@ -161,6 +185,8 @@ pub struct InputReport {
     pub xdotool: Check,
     /// Wayland virtual-keyboard backend for layout-safe Unicode literal text.
     pub wtype: Check,
+    /// Selkies pixelflux computer-use server. Detail is the port only.
+    pub pixelflux: Check,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -269,23 +295,23 @@ pub fn doctor_report() -> DoctorReport {
     hydrate_session_bus_env();
 
     let platform = platform_report();
-    let (portals, remote_desktop_keyboard) = portal_report();
+    let portals = portal_report();
     let accessibility = accessibility_report();
     let windowing = windowing_report(&platform);
     let input = input_report();
     let readiness = readiness_report_with_portal_keyboard(
         &platform,
-        &remote_desktop_keyboard,
+        &portals.remote_desktop_keyboard,
         &accessibility,
         &windowing,
         &input,
-        !screenshot_backends(&platform, &portals).is_empty(),
+        !screenshot_backends(&platform, &portals, &input).is_empty(),
     );
 
     let capabilities = capability_map_with_portal_keyboard(
         &platform,
         &portals,
-        &remote_desktop_keyboard,
+        &portals.remote_desktop_keyboard,
         &accessibility,
         &windowing,
         &input,
@@ -331,12 +357,16 @@ fn capability_map_with_portal_keyboard(
     input: &InputReport,
 ) -> CapabilityMap {
     let mut input_backends = Vec::new();
+    if input.pixelflux.ok {
+        input_backends.push("pixelflux".to_string());
+    }
     // Absolute uinput pointer: accurate, non-blocking of coordinates; preferred.
     if input.uinput.ok && platform_is_wayland(platform) && !is_cosmic_wayland_platform(platform) {
         input_backends.push("abs_pointer".to_string());
     }
     let force_ydotool = env_flag_enabled_any(FORCE_YDOTOOL_KEYBOARD_ENV_KEYS);
     let force_xdotool = env_flag_enabled_any(FORCE_XDOTOOL_KEYBOARD_ENV_KEYS);
+    let force_portal_keyboard = env_flag_enabled_any(FORCE_PORTAL_KEYBOARD_ENV_KEYS);
     let portal_pointer_available = portal_pointer_input_available(platform, portals);
     let portal_keyboard_available =
         portal_keyboard_input_available(platform, remote_desktop_keyboard);
@@ -352,11 +382,13 @@ fn capability_map_with_portal_keyboard(
     if should_advertise_xdotool(platform, input, force_ydotool, force_xdotool) {
         input_backends.push("xdotool".to_string());
     }
-    if platform_is_wayland(platform)
-        && wtype_compatible_wayland_desktop(platform.xdg_current_desktop.as_deref())
-        && input.wtype.ok
-        && !force_ydotool
-    {
+    if should_advertise_wtype(
+        platform,
+        input,
+        force_ydotool,
+        force_xdotool,
+        force_portal_keyboard,
+    ) {
         input_backends.push("wtype".to_string());
     }
     let portal_first = portal_forced_for_all_input
@@ -373,7 +405,7 @@ fn capability_map_with_portal_keyboard(
         input_backends.push("portal".to_string());
     }
 
-    let screenshot_backends = screenshot_backends(platform, portals);
+    let screenshot_backends = screenshot_backends(platform, portals, input);
 
     let mut window_backends = Vec::new();
     let x11_available = windowing
@@ -404,10 +436,15 @@ fn capability_map_with_portal_keyboard(
     if windowing.niri.ok {
         window_backends.push(NIRI_BACKEND.to_string());
     }
-    // i3, labwc and the generic X11/EWMH backend have no dedicated
-    // WindowingReport field; read them from the probe map so the capability
-    // list matches the registry order.
-    for backend in [I3_BACKEND, LABWC_BACKEND] {
+    // i3, labwc, wlr-foreign-toplevel and the generic X11/EWMH backend have
+    // no dedicated WindowingReport field; read them from the probe map so the
+    // capability list matches the registry order.
+    for backend in [
+        UMBRIEL_BACKEND,
+        I3_BACKEND,
+        LABWC_BACKEND,
+        WLR_FOREIGN_TOPLEVEL_BACKEND,
+    ] {
         if windowing
             .backends
             .get(backend)
@@ -439,12 +476,18 @@ fn capability_map_with_portal_keyboard(
         window_control: window_backends.first().cloned(),
     };
 
+    let background_input =
+        crate::background_input::available_routes(!accessibility_backends.is_empty());
+
     CapabilityMap {
         input: input_backends,
         screenshot: screenshot_backends,
         window_control: window_backends,
         accessibility: accessibility_backends,
         isolation,
+        background_input,
+        background_seat: crate::agent_seat::doctor_summary(),
+        background_pointer: crate::virtual_pen::doctor_summary(),
         preferred,
     }
 }
@@ -809,6 +852,7 @@ fn platform_report() -> PlatformReport {
         xdg_runtime_dir: xdg_runtime_dir().map(|path| path.display().to_string()),
         gnome_shell_version: command_check("gnome-shell", &["--version"]),
         gnome_screenshot: command_check("gnome-screenshot", &["--version"]),
+        dms_screenshot: dms_screenshot_check(),
         x11_display: x11_display_check(),
     }
 }
@@ -825,26 +869,24 @@ fn x11_display_check() -> Check {
     }
 }
 
-fn portal_report() -> (PortalReport, Check) {
+fn portal_report() -> PortalReport {
     let (remote_desktop, remote_desktop_keyboard, screencast) = remote_desktop_portal_checks();
-    (
-        PortalReport {
-            desktop_portal: bus_name_check("org.freedesktop.portal.Desktop"),
-            remote_desktop,
-            screencast,
-            screenshot: portal_interface_methods_check(
-                "org.freedesktop.portal.Screenshot",
-                SCREENSHOT_PORTAL_METHODS,
-            ),
-            input_capture: portal_interface_methods_check(
-                "org.freedesktop.portal.InputCapture",
-                INPUT_CAPTURE_PORTAL_METHODS,
-            ),
-            mutter_remote_desktop: bus_name_check("org.gnome.Mutter.RemoteDesktop"),
-            mutter_screencast: bus_name_check("org.gnome.Mutter.ScreenCast"),
-        },
+    PortalReport {
         remote_desktop_keyboard,
-    )
+        desktop_portal: bus_name_check("org.freedesktop.portal.Desktop"),
+        remote_desktop,
+        screencast,
+        screenshot: portal_interface_methods_check(
+            "org.freedesktop.portal.Screenshot",
+            SCREENSHOT_PORTAL_METHODS,
+        ),
+        input_capture: portal_interface_methods_check(
+            "org.freedesktop.portal.InputCapture",
+            INPUT_CAPTURE_PORTAL_METHODS,
+        ),
+        mutter_remote_desktop: bus_name_check("org.gnome.Mutter.RemoteDesktop"),
+        mutter_screencast: bus_name_check("org.gnome.Mutter.ScreenCast"),
+    }
 }
 
 fn accessibility_report() -> AccessibilityReport {
@@ -901,7 +943,7 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
             "A window listing backend is available for list_windows, focused_window, and targeted input verification."
         }
     } else {
-        "Window listing is unavailable or denied. Computer Use can still use screenshots, AT-SPI, and global ydotool input, but targeted window input cannot be verified. On GNOME, run setup_window_targeting to install the optional GNOME Shell extension backend. On COSMIC, ensure the bundled COSMIC helper is present and can connect to the session. On KDE/Plasma, ensure KWin exposes org.kde.KWin scripting on the session bus. On Hyprland, ensure hyprctl is available in the session. On niri, ensure the session exposes NIRI_SOCKET so the niri IPC socket is reachable. On labwc, the session socket labwc.sock lists windows."
+        "Window listing is unavailable or denied. Computer Use can still use screenshots, AT-SPI, and global ydotool input, but targeted window input cannot be verified. On GNOME, run setup_window_targeting to install the optional GNOME Shell extension backend. On COSMIC, ensure the bundled COSMIC helper is present and can connect to the session. On KDE/Plasma, ensure KWin exposes org.kde.KWin scripting on the session bus. On Hyprland, ensure hyprctl is available in the session. On niri, ensure the session exposes NIRI_SOCKET so the niri IPC socket is reachable. On labwc, the session socket labwc.sock lists windows. On other wlroots compositors, zwlr_foreign_toplevel_manager_v1 lists windows."
     }
     .to_string();
 
@@ -928,6 +970,25 @@ fn check_from_backend_probe(probe: &registry::BackendProbe) -> Check {
     }
 }
 
+fn pixelflux_check() -> Check {
+    let Some(config) = crate::pixelflux::PixelfluxConfig::from_env() else {
+        return Check::fail("PIXELFLUX_CU is not set");
+    };
+    let port = config.port;
+    let probed = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(crate::pixelflux::probe(&config)).ok()
+    })
+    .join();
+    match probed {
+        Ok(Some(())) => Check::ok(port.to_string()),
+        _ => Check::fail(format!("{port} unreachable")),
+    }
+}
+
 fn input_report() -> InputReport {
     InputReport {
         ydotool: match ydotool::ensure_supported() {
@@ -939,6 +1000,7 @@ fn input_report() -> InputReport {
         uinput: read_write_path_check(Path::new("/dev/uinput")),
         xdotool: command_path_check("xdotool"),
         wtype: command_path_check("wtype"),
+        pixelflux: pixelflux_check(),
     }
 }
 
@@ -956,14 +1018,24 @@ fn readiness_report(
         accessibility,
         windowing,
         input,
-        !screenshot_backends(platform, portals).is_empty(),
+        !screenshot_backends(platform, portals, input).is_empty(),
     )
 }
 
 /// Screenshot routes in the order `capture_screenshot_raw` tries them. Both the
 /// capability map and readiness read this list so they cannot disagree.
-fn screenshot_backends(platform: &PlatformReport, portals: &PortalReport) -> Vec<String> {
+fn screenshot_backends(
+    platform: &PlatformReport,
+    portals: &PortalReport,
+    input: &InputReport,
+) -> Vec<String> {
     let mut backends = Vec::new();
+    if input.pixelflux.ok {
+        backends.push("pixelflux".to_string());
+    }
+    if platform.dms_screenshot.ok {
+        backends.push("dms".to_string());
+    }
     if platform.gnome_shell_version.ok {
         backends.push("gnome_shell".to_string());
     }
@@ -1086,7 +1158,8 @@ fn can_send_development_input(
 ) -> bool {
     let force_ydotool = env_flag_enabled_any(FORCE_YDOTOOL_KEYBOARD_ENV_KEYS);
     let force_xdotool = env_flag_enabled_any(FORCE_XDOTOOL_KEYBOARD_ENV_KEYS);
-    portal_keyboard_input_available(platform, remote_desktop_keyboard)
+    input.pixelflux.ok
+        || portal_keyboard_input_available(platform, remote_desktop_keyboard)
         || platform_is_wayland(platform)
             && wtype_compatible_wayland_desktop(platform.xdg_current_desktop.as_deref())
             && input.wtype.ok
@@ -1236,6 +1309,23 @@ pub(crate) fn wtype_compatible_wayland_desktop(desktop: Option<&str>) -> bool {
     })
 }
 
+fn should_advertise_wtype(
+    platform: &PlatformReport,
+    input: &InputReport,
+    force_ydotool: bool,
+    force_xdotool: bool,
+    force_portal_keyboard: bool,
+) -> bool {
+    // The server routes keyboard input to xdotool before wtype only when
+    // xdotool can run, and to the portal whenever it is forced.
+    platform_is_wayland(platform)
+        && wtype_compatible_wayland_desktop(platform.xdg_current_desktop.as_deref())
+        && input.wtype.ok
+        && !force_ydotool
+        && !should_advertise_xdotool(platform, input, force_ydotool, force_xdotool)
+        && !force_portal_keyboard
+}
+
 fn should_advertise_xdotool(
     platform: &PlatformReport,
     input: &InputReport,
@@ -1381,11 +1471,35 @@ fn remote_desktop_portal_checks() -> (Check, Check, Check) {
             "AvailableSourceTypes",
         ],
     );
+    let screencast_version = command_check_with_session_bus(
+        "busctl",
+        &[
+            "--user",
+            "get-property",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast",
+            "version",
+        ],
+    );
+    let available_cursor_modes = command_check_with_session_bus(
+        "busctl",
+        &[
+            "--user",
+            "get-property",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast",
+            "AvailableCursorModes",
+        ],
+    );
     let pointer = remote_desktop_pointer_check_from(
         &introspection,
         &screencast,
         &available_device_types,
         &available_source_types,
+        &screencast_version,
+        &available_cursor_modes,
     );
     let keyboard = remote_desktop_keyboard_check_from(&introspection, &available_device_types);
     (pointer, keyboard, screencast)
@@ -1396,6 +1510,8 @@ fn remote_desktop_pointer_check_from(
     screencast: &Check,
     available_device_types: &Check,
     available_source_types: &Check,
+    screencast_version: &Check,
+    available_cursor_modes: &Check,
 ) -> Check {
     if !introspection.ok {
         return Check::fail(introspection.detail.clone());
@@ -1442,9 +1558,59 @@ fn remote_desktop_pointer_check_from(
         ));
     }
 
+    let version = match screencast_version_number(screencast_version) {
+        Ok(version) => version,
+        Err(detail) => return Check::fail(detail),
+    };
+    if version >= SCREENCAST_CURSOR_MODE_VERSION {
+        let cursor_modes = match screencast_cursor_modes(available_cursor_modes) {
+            Ok(cursor_modes) => cursor_modes,
+            Err(detail) => return Check::fail(detail),
+        };
+        if cursor_modes & crate::remote_desktop::CURSOR_MODE_HIDDEN == 0 {
+            return Check::fail(format!(
+                "ScreenCast AvailableCursorModes={cursor_modes} does not include hidden cursor mode"
+            ));
+        }
+
+        return Check::ok(format!(
+            "pointer-capable RemoteDesktop portal (AvailableDeviceTypes={device_types}, AvailableSourceTypes={source_types}, ScreenCast version={version}, AvailableCursorModes={cursor_modes})"
+        ));
+    }
+
     Check::ok(format!(
-        "pointer-capable RemoteDesktop portal (AvailableDeviceTypes={device_types}, AvailableSourceTypes={source_types})"
+        "pointer-capable RemoteDesktop portal (AvailableDeviceTypes={device_types}, AvailableSourceTypes={source_types}, ScreenCast version={version}, hidden cursor mode is the interface default)"
     ))
+}
+
+fn screencast_version_number(screencast_version: &Check) -> Result<u32, String> {
+    if !screencast_version.ok {
+        return Err(format!(
+            "ScreenCast version is unavailable: {}",
+            screencast_version.detail
+        ));
+    }
+    parse_busctl_u32_property(&screencast_version.detail).ok_or_else(|| {
+        format!(
+            "ScreenCast version has an unexpected value: {}",
+            screencast_version.detail
+        )
+    })
+}
+
+fn screencast_cursor_modes(available_cursor_modes: &Check) -> Result<u32, String> {
+    if !available_cursor_modes.ok {
+        return Err(format!(
+            "ScreenCast AvailableCursorModes is unavailable: {}",
+            available_cursor_modes.detail
+        ));
+    }
+    parse_busctl_u32_property(&available_cursor_modes.detail).ok_or_else(|| {
+        format!(
+            "ScreenCast AvailableCursorModes has an unexpected value: {}",
+            available_cursor_modes.detail
+        )
+    })
 }
 
 fn remote_desktop_keyboard_check_from(
@@ -1634,6 +1800,17 @@ fn gdbus_call_check(destination: &str, object_path: &str, method: &str, args: &[
     ];
     command_args.extend_from_slice(args);
     command_check_with_session_bus("gdbus", &command_args)
+}
+
+/// The `dms` route `capture_screenshot_raw` tries on an Umbriel session.
+fn dms_screenshot_check() -> Check {
+    if !crate::windowing::backends::umbriel::is_umbriel_session() {
+        Check::fail("not an Umbriel session")
+    } else if crate::screenshot_impl::dms_on_path() {
+        Check::ok("dms is on PATH")
+    } else {
+        Check::fail("dms is not on PATH")
+    }
 }
 
 fn command_check(command: &str, args: &[&str]) -> Check {
@@ -1832,12 +2009,14 @@ pub(crate) mod tests {
             xdg_runtime_dir: Some("/run/user/1000".to_string()),
             gnome_shell_version: Check::ok("GNOME Shell 46.0"),
             gnome_screenshot: Check::ok("gnome-screenshot 41.0"),
+            dms_screenshot: Check::fail("not an Umbriel session"),
             x11_display: Check::fail("not a native X11 session"),
         }
     }
 
     fn portal_report(remote_desktop: Check) -> PortalReport {
         PortalReport {
+            remote_desktop_keyboard: remote_desktop.clone(),
             desktop_portal: Check::ok("ok"),
             remote_desktop,
             screencast: Check::fail("missing"),
@@ -1925,6 +2104,7 @@ pub(crate) mod tests {
             uinput,
             xdotool: Check::fail("missing xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         }
     }
 
@@ -2051,6 +2231,7 @@ pub(crate) mod tests {
             uinput: Check::fail("missing"),
             xdotool: Check::ok("xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         };
 
         let capabilities = capability_map(
@@ -2063,6 +2244,18 @@ pub(crate) mod tests {
 
         assert_eq!(capabilities.input, ["xdotool", "ydotool"]);
         assert_eq!(capabilities.preferred.input.as_deref(), Some("xdotool"));
+    }
+
+    #[test]
+    fn pixelflux_only_desktop_is_input_ready() {
+        let platform = platform_report();
+        let mut input = input_report(false);
+        input.pixelflux = Check::ok("loopback port 8080");
+        assert!(can_send_development_input(
+            &platform,
+            &Check::fail("missing portal"),
+            &input,
+        ));
     }
 
     #[test]
@@ -2135,6 +2328,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn writable_uinput_advertises_abs_pointer_first() {
+        let platform = platform_report();
+        let portals = portal_report(Check::fail("missing"));
+        let accessibility = accessibility_report(Check::ok("bus"), Check::ok("true"));
+        let windowing = windowing_report(true, true);
+        let input = input_report_parts(
+            Check::ok("ydotool"),
+            Check::ok("ydotoold"),
+            Check::ok("connectable"),
+            Check::ok("read/write: /dev/uinput"),
+        );
+
+        let capabilities = capability_map(&platform, &portals, &accessibility, &windowing, &input);
+
+        assert_eq!(capabilities.input, ["abs_pointer", "ydotool"]);
+    }
+
+    #[test]
     fn portal_force_order_requires_both_input_modalities() {
         assert!(force_portal_for_all_input(true, true, false, false));
         assert!(!force_portal_for_all_input(true, false, false, false));
@@ -2198,6 +2409,8 @@ pub(crate) mod tests {
             &screencast_runtime_introspection(),
             &available_device_types,
             &Check::ok("u 1"),
+            &Check::ok("u 2"),
+            &Check::ok("u 2"),
         );
         let keyboard = remote_desktop_keyboard_check_from(&introspection, &available_device_types);
 
@@ -2287,6 +2500,8 @@ pub(crate) mod tests {
             &Check::ok("NAME TYPE SIGNATURE RESULT/VALUE FLAGS"),
             &Check::ok("u 2"),
             &Check::ok("u 1"),
+            &Check::ok("u 2"),
+            &Check::ok("u 2"),
         );
 
         assert!(!check.ok);
@@ -2298,6 +2513,8 @@ pub(crate) mod tests {
         let check = remote_desktop_pointer_check_from(
             &remote_desktop_runtime_introspection(),
             &screencast_runtime_introspection(),
+            &Check::ok("u 2"),
+            &Check::ok("u 2"),
             &Check::ok("u 2"),
             &Check::ok("u 2"),
         );
@@ -2336,6 +2553,8 @@ pub(crate) mod tests {
             &remote_desktop_runtime_introspection(),
             &screencast_runtime_introspection(),
             &available_device_types,
+            &Check::ok("u 1"),
+            &Check::ok("u 2"),
             &Check::ok("u 1"),
         );
         let keyboard = remote_desktop_keyboard_check_from(
@@ -2387,6 +2606,7 @@ pub(crate) mod tests {
             uinput: Check::fail("missing"),
             xdotool: Check::ok("xdotool"),
             wtype: Check::fail("missing wtype"),
+            pixelflux: Check::fail("PIXELFLUX_CU is not set"),
         };
 
         let capabilities = capability_map(
@@ -2842,10 +3062,10 @@ pub(crate) mod tests {
 
     #[test]
     fn ydotool_socket_check_rejects_legacy_stream_socket() {
-        let dir = std::env::temp_dir().join(format!(
-            "computer-use-linux-diagnostics-{}",
-            std::process::id()
-        ));
+        let dir = crate::test_sockets::socket_fixture(
+            &format!("cul-diag-stream-{}", std::process::id()),
+            "ydotool.sock",
+        );
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp diagnostics dir");
         let socket = dir.join("ydotool.sock");
@@ -2861,10 +3081,10 @@ pub(crate) mod tests {
 
     #[test]
     fn ydotool_socket_check_accepts_datagram_socket() {
-        let dir = std::env::temp_dir().join(format!(
-            "computer-use-linux-diagnostics-dgram-{}",
-            std::process::id()
-        ));
+        let dir = crate::test_sockets::socket_fixture(
+            &format!("cul-diag-dgram-{}", std::process::id()),
+            "ydotool.sock",
+        );
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp diagnostics dir");
         let socket = dir.join("ydotool.sock");
@@ -2898,5 +3118,104 @@ pub(crate) mod tests {
             .blockers
             .iter()
             .any(|blocker| blocker.contains("COSMIC Wayland window introspection")));
+    }
+
+    #[test]
+    fn desktop_env_hydration_imports_the_niri_socket() {
+        let current_env = HashMap::new();
+        let session_env = HashMap::from([(
+            "NIRI_SOCKET".to_string(),
+            "/run/user/1000/niri.wayland-1.42.sock".to_string(),
+        )]);
+
+        let updates = desktop_env_hydration_updates(&current_env, &session_env);
+
+        assert!(updates.iter().any(|(key, value)| {
+            *key == "NIRI_SOCKET" && value == "/run/user/1000/niri.wayland-1.42.sock"
+        }));
+    }
+
+    #[test]
+    fn wtype_capability_honors_keyboard_backend_overrides() {
+        let mut platform = platform_report();
+        platform.xdg_session_type = Some("wayland".to_string());
+        platform.xdg_current_desktop = Some("Hyprland".to_string());
+        platform.wayland_display = Some("wayland-0".to_string());
+        let mut input = input_report(false);
+        input.wtype = Check::ok("wtype");
+
+        assert!(should_advertise_wtype(
+            &platform, &input, false, false, false
+        ));
+        assert!(!should_advertise_wtype(
+            &platform, &input, true, false, false
+        ));
+        assert!(!should_advertise_wtype(
+            &platform, &input, false, false, true
+        ));
+
+        // Forcing xdotool hides wtype only when xdotool can run: installed,
+        // with DISPLAY set, as the server's keyboard routing requires.
+        assert!(should_advertise_wtype(
+            &platform, &input, false, true, false
+        ));
+        input.xdotool = Check::ok("xdotool");
+        assert!(!should_advertise_wtype(
+            &platform, &input, false, true, false
+        ));
+        platform.display = None;
+        assert!(should_advertise_wtype(
+            &platform, &input, false, true, false
+        ));
+    }
+
+    #[test]
+    fn remote_desktop_pointer_rejects_missing_hidden_cursor_mode() {
+        let check = remote_desktop_pointer_check_from(
+            &remote_desktop_runtime_introspection(),
+            &screencast_runtime_introspection(),
+            &Check::ok("u 2"),
+            &Check::ok("u 1"),
+            &Check::ok("u 2"),
+            &Check::ok("u 2"),
+        );
+
+        assert!(!check.ok);
+        assert!(check.detail.contains("does not include hidden cursor mode"));
+    }
+
+    #[test]
+    fn remote_desktop_pointer_accepts_screencast_v1_default_hidden_cursor() {
+        let check = remote_desktop_pointer_check_from(
+            &remote_desktop_runtime_introspection(),
+            &screencast_runtime_introspection(),
+            &Check::ok("u 2"),
+            &Check::ok("u 1"),
+            &Check::ok("u 1"),
+            &Check::fail("AvailableCursorModes is not available on ScreenCast v1"),
+        );
+
+        assert!(check.ok);
+        assert!(check
+            .detail
+            .contains("hidden cursor mode is the interface default"));
+    }
+
+    #[test]
+    fn capability_map_reports_niri_window_control() {
+        let platform = platform_report();
+        let portals = portal_report(Check::fail("missing"));
+        let accessibility = accessibility_report(Check::ok("bus"), Check::ok("true"));
+        let mut windowing = windowing_report(false, false);
+        windowing.niri = Check::ok("niri msg returned windows");
+        let input = input_report(false);
+
+        let capabilities = capability_map(&platform, &portals, &accessibility, &windowing, &input);
+
+        assert_eq!(capabilities.window_control, vec![NIRI_BACKEND]);
+        assert_eq!(
+            capabilities.preferred.window_control.as_deref(),
+            Some(NIRI_BACKEND)
+        );
     }
 }

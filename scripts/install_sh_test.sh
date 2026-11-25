@@ -164,11 +164,12 @@ test_non_systemd_host_gets_manual_guidance() (
     export XDG_RUNTIME_DIR="/run/user/test"
     local uinput
     uinput="$(mktemp)"
-    trap 'rm -f "${uinput}"' EXIT
     export COMPUTER_USE_LINUX_UINPUT_DEVICE="${uinput}"
 
     # shellcheck source=../install.sh
     source "${INSTALLER}"
+    # Set after sourcing: install.sh installs its own EXIT trap.
+    trap 'rm -f "${uinput}"' EXIT
     systemd_user_manager_available() { return 1; }
     ydotoold() { :; }
 
@@ -185,11 +186,12 @@ test_non_systemd_host_requires_uinput_access() (
     local uinput
     uinput="$(mktemp)"
     chmod 000 "${uinput}"
-    trap 'chmod 600 "${uinput}"; rm -f "${uinput}"' EXIT
     export COMPUTER_USE_LINUX_UINPUT_DEVICE="${uinput}"
 
     # shellcheck source=../install.sh
     source "${INSTALLER}"
+    # Set after sourcing: install.sh installs its own EXIT trap.
+    trap 'chmod 600 "${uinput}"; rm -f "${uinput}"' EXIT
     systemd_user_manager_available() { return 1; }
     ydotoold() { :; }
 
@@ -332,8 +334,9 @@ test_enabled_gnome_extension_is_upgraded() (
     local data_home
     data_home="$(mktemp -d "${cache}/cul-gnome-upgrade.XXXXXX")" || return 1
     export XDG_DATA_HOME="${data_home}"
-    trap 'rm -rf -- "${XDG_DATA_HOME}"' EXIT
     source "${INSTALLER}"
+    # Set after sourcing: install.sh installs its own EXIT trap.
+    trap 'rm -rf -- "${XDG_DATA_HOME}"' EXIT
     local installed="${XDG_DATA_HOME}/gnome-shell/extensions/${EXT_UUID}"
     mkdir -p "${installed}"
     printf '%s\n' '// old extension' >"${installed}/extension.js"
@@ -354,6 +357,95 @@ test_enabled_gnome_extension_is_upgraded() (
     cmp -s "${EXT_SRC_DIR}/metadata.json" "${installed}/metadata.json" || return 1
     assert_contains "${output}" 'log out and back in' || return 1
 )
+
+test_extension_unpacks_beside_the_extensions_directory() (
+    # gnome-extensions install unpacks into XDG_CACHE_HOME and renames the
+    # result into place; a cache on another filesystem fails with EXDEV after
+    # the installed copy is gone. The installer must point it next to the
+    # extensions directory.
+    set --
+    export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
+    local cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+    mkdir -p "${cache}" || return 1
+    local data_home
+    data_home="$(mktemp -d "${cache}/cul-gnome-stage.XXXXXX")" || return 1
+    export XDG_DATA_HOME="${data_home}"
+    source "${INSTALLER}"
+    trap 'rm -rf -- "${XDG_DATA_HOME}"' EXIT
+    local extensions="${XDG_DATA_HOME}/gnome-shell/extensions"
+    local seen="${XDG_DATA_HOME}/seen-cache"
+    gnome-extensions() {
+        case "$1" in
+            list) return 0 ;;
+            pack) : >"bridge.shell-extension.zip" ;;
+            install) printf '%s\n' "${XDG_CACHE_HOME}" >"${seen}" ;;
+            enable) return 1 ;;
+        esac
+    }
+    install_gnome_extension >/dev/null || true
+    [[ -f "${seen}" ]] || return 1
+    local used
+    used="$(cat "${seen}")"
+    assert_eq "${used%/*}" "${extensions}" || return 1
+    # The staging directory is removed afterwards.
+    [[ ! -e "${used}" ]] || return 1
+)
+
+# Upgrades an enabled extension whose installed metadata.json is the source
+# file edited by the sed script $1, with extension.js unchanged, and prints
+# the installer's output.
+upgrade_enabled_extension_metadata() (
+    local edit="$1"
+    # install.sh parses the positional arguments it is sourced with.
+    set --
+    export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
+    local cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+    mkdir -p "${cache}" || return 1
+    local data_home
+    data_home="$(mktemp -d "${cache}/cul-gnome-metadata.XXXXXX")" || return 1
+    export XDG_DATA_HOME="${data_home}"
+    source "${INSTALLER}"
+    # Set after sourcing: install.sh installs its own EXIT trap.
+    trap 'rm -rf -- "${XDG_DATA_HOME}"' EXIT
+    local installed="${XDG_DATA_HOME}/gnome-shell/extensions/${EXT_UUID}"
+    mkdir -p "${installed}"
+    cp "${EXT_SRC_DIR}/extension.js" "${installed}/extension.js"
+    sed -e "${edit}" "${EXT_SRC_DIR}/metadata.json" >"${installed}/metadata.json"
+    ! cmp -s "${EXT_SRC_DIR}/metadata.json" "${installed}/metadata.json" || return 1
+    gnome-extensions() {
+        case "$1" in
+            list) printf '%s\n' "${EXT_UUID}" ;;
+            pack) : >"bridge.shell-extension.zip" ;;
+            install) cp "${EXT_SRC_DIR}/metadata.json" "${installed}/metadata.json" ;;
+            enable) return 1 ;;
+        esac
+    }
+    install_gnome_extension || return 1
+    cmp -s "${EXT_SRC_DIR}/metadata.json" "${installed}/metadata.json" || return 1
+)
+
+test_display_metadata_upgrade_needs_no_login() {
+    # v0.7.44 added url to metadata.json and left extension.js as it was.
+    local output
+    output="$(upgrade_enabled_extension_metadata \
+        '/"url"/d; s/"description": "[^"]*"/"description": "An \\"older\\" text"/; s/\("uuid": "[^"]*",\)/\1\n  "version-name": "0.1",/')" || return 1
+    assert_contains "${output}" 'no new login needed' || return 1
+    assert_not_contains "${output}" 'log out' || return 1
+}
+
+test_load_metadata_upgrade_needs_login() {
+    local output
+    output="$(upgrade_enabled_extension_metadata 's/"shell-version": \[/& "44",/')" || return 1
+    assert_contains "${output}" 'log out and back in' || return 1
+}
+
+test_field_beside_display_field_needs_login() {
+    # A field GNOME Shell acts on, on the same line as a display field.
+    local output
+    output="$(upgrade_enabled_extension_metadata \
+        's/"name": \("[^"]*"\),/"name": \1, "session-modes": ["user", "unlock-dialog"],/')" || return 1
+    assert_contains "${output}" 'log out and back in' || return 1
+}
 
 run_test() {
     local name="$1" test_fn="$2"
@@ -382,3 +474,7 @@ run_test "doctor raw fallback accepts platform capability blockers" test_doctor_
 run_test "doctor raw fallback rejects missing install prerequisites" test_doctor_raw_fallback_rejects_missing_install_prerequisite
 
 run_test "enabled GNOME extension assets are upgraded" test_enabled_gnome_extension_is_upgraded
+run_test "GNOME extension unpacks beside the extensions directory" test_extension_unpacks_beside_the_extensions_directory
+run_test "a display metadata upgrade needs no new login" test_display_metadata_upgrade_needs_no_login
+run_test "a shell-version upgrade needs a new login" test_load_metadata_upgrade_needs_login
+run_test "a field beside a display field needs a new login" test_field_beside_display_field_needs_login

@@ -41,7 +41,9 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEVICE_KEYBOARD: u32 = 1;
 const DEVICE_POINTER: u32 = 2;
 const SOURCE_MONITOR: u32 = 1;
-const CURSOR_MODE_HIDDEN: u32 = 1;
+/// The ScreenCast `cursor_mode` that pointer sessions request; doctor
+/// checks the portal offers it.
+pub(crate) const CURSOR_MODE_HIDDEN: u32 = 1;
 
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -82,6 +84,22 @@ pub struct PortalKeyboardSession {
     valid: Arc<AtomicBool>,
 }
 
+/// The server's cross-backend input lock, held by a portal release guard so
+/// no other backend sends input until a cancelled portal action's release
+/// cleanup has finished. Clones share the one lock.
+#[derive(Clone, Debug)]
+pub(crate) struct InputOperationGuard {
+    _guard: Arc<OwnedMutexGuard<()>>,
+}
+
+impl InputOperationGuard {
+    pub(crate) fn new(guard: OwnedMutexGuard<()>) -> Self {
+        Self {
+            _guard: Arc::new(guard),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PortalStream {
     node_id: u32,
@@ -115,6 +133,7 @@ struct PointerReleaseGuard {
     session_handle: OwnedObjectPath,
     button: Option<i32>,
     input_guard: Option<OwnedMutexGuard<()>>,
+    operation_guard: Option<InputOperationGuard>,
     valid: Arc<AtomicBool>,
 }
 
@@ -124,6 +143,7 @@ struct KeyboardReleaseGuard {
     session_handle: OwnedObjectPath,
     pressed: Vec<PortalKey>,
     input_guard: Option<OwnedMutexGuard<()>>,
+    operation_guard: Option<InputOperationGuard>,
     valid: Arc<AtomicBool>,
 }
 
@@ -153,6 +173,25 @@ pub enum ScrollDirection {
 }
 
 pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
+    match start_portal_pointer_session_inner(true).await {
+        Err(error) if error.is::<GnomeEisStartupFailure>() => {
+            eprintln!("[computer-use-linux] GNOME EIS startup failed ({error:#}); starting a fresh legacy pointer session");
+            start_portal_pointer_session_inner(false).await
+        }
+        result => result,
+    }
+}
+
+#[derive(Debug)]
+struct GnomeEisStartupFailure(String);
+impl std::fmt::Display for GnomeEisStartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for GnomeEisStartupFailure {}
+
+async fn start_portal_pointer_session_inner(try_gnome_eis: bool) -> Result<PortalPointerSession> {
     hydrate_session_bus_env();
 
     let connection = Connection::session()
@@ -172,12 +211,12 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
         devices & DEVICE_POINTER != 0 && !streams.is_empty(),
         restore_token,
     );
-    commit_restore_permit(permit, restore_token).await;
-
     if devices & DEVICE_POINTER == 0 {
+        commit_restore_permit(permit, restore_token).await;
         bail!("remote desktop portal session started without pointer access");
     }
     if streams.is_empty() {
+        commit_restore_permit(permit, restore_token).await;
         bail!("remote desktop portal session started without any monitor streams");
     }
 
@@ -193,21 +232,45 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
     {
         assign_stream_pixel_scales(&mut streams, desktop_layout.as_deref());
     }
-    let ei = cosmic_eis_input(&connection, &session_handle, DeviceKind::Pointer).await?;
-    if ei.is_some() {
-        // COSMIC video stream sizes are physical, while EIS takes global
-        // logical coordinates. These streams now select outputs only.
-        for stream in &mut streams {
-            if let Some(monitor) = desktop_layout.as_ref().and_then(|layout| {
-                layout
-                    .iter()
-                    .find(|monitor| stream.position == Some((monitor.x, monitor.y)))
-            }) {
-                stream.size = Some((monitor.width, monitor.height));
-                stream.pixel_scale = 1.0;
-            }
+    let gnome_eis = try_gnome_eis
+        && env_token_contains("XDG_CURRENT_DESKTOP", "gnome")
+        && streams.iter().any(|stream| stream.pixel_scale > 1.0);
+    let ei = match portal_eis_input(&connection, &session_handle, DeviceKind::Pointer, gnome_eis)
+        .await
+    {
+        Ok(ei) => ei,
+        Err(error) if gnome_eis => {
+            // ConnectToEIS may already have upgraded this session, including
+            // after a lost reply. Notify* is then forbidden. No input was sent;
+            // close it before opening a legacy session. Retain the grant's
+            // restore token so persistence can avoid another consent dialog.
+            let _ = tokio::time::timeout(
+                RELEASE_TIMEOUT,
+                close_portal_session(&connection, &session_handle),
+            )
+            .await;
+            cleanup.disarm();
+            commit_restore_permit(permit, restore_token).await;
+            return Err(anyhow::Error::new(GnomeEisStartupFailure(format!(
+                "{error:#}"
+            ))));
         }
+        Err(error) => {
+            // EIS setup failed after Start produced a restore token (for
+            // example on COSMIC, where there is no GNOME EIS fallback path).
+            // Retain the grant's restore token so persistence can avoid
+            // another consent dialog, mirroring the GNOME arm above and the
+            // early bail-outs after Start.
+            commit_restore_permit(permit, restore_token).await;
+            return Err(error);
+        }
+    };
+    if ei.is_some() {
+        // EIS takes global logical coordinates on COSMIC and GNOME. Stream
+        // rectangles select outputs; the D-Bus stream pixel scale is unused.
+        normalize_eis_streams(&mut streams, desktop_layout.as_deref());
     }
+    commit_restore_permit(permit, restore_token).await;
     cleanup.disarm();
 
     Ok(PortalPointerSession {
@@ -220,6 +283,19 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
     })
+}
+
+fn normalize_eis_streams(streams: &mut [PortalStream], layout: Option<&[LogicalMonitor]>) {
+    for stream in streams {
+        if let Some(monitor) = layout.and_then(|layout| {
+            layout
+                .iter()
+                .find(|monitor| stream.position == Some((monitor.x, monitor.y)))
+        }) {
+            stream.size = Some((monitor.width, monitor.height));
+            stream.pixel_scale = 1.0;
+        }
+    }
 }
 
 pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
@@ -241,7 +317,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     if devices & DEVICE_KEYBOARD == 0 {
         bail!("remote desktop portal session started without keyboard access");
     }
-    let ei = cosmic_eis_input(&connection, &session_handle, DeviceKind::Keyboard).await?;
+    let ei = portal_eis_input(&connection, &session_handle, DeviceKind::Keyboard, false).await?;
     cleanup.disarm();
 
     Ok(PortalKeyboardSession {
@@ -258,7 +334,7 @@ fn portal_input_lock() -> Arc<AsyncMutex<()>> {
     Arc::clone(INPUT_LOCK.get_or_init(|| Arc::new(AsyncMutex::new(()))))
 }
 
-async fn kwin_desktop_layout() -> Option<Vec<LogicalMonitor>> {
+pub(crate) async fn kwin_desktop_layout() -> Option<Vec<LogicalMonitor>> {
     if !env_token_contains("XDG_CURRENT_DESKTOP", "kde")
         && !env_token_contains("XDG_CURRENT_DESKTOP", "plasma")
     {
@@ -267,7 +343,16 @@ async fn kwin_desktop_layout() -> Option<Vec<LogicalMonitor>> {
     crate::windowing::backends::kwin::output_layout().await.ok()
 }
 
-async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
+pub(crate) async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
+    match compositor_desktop_layout().await {
+        Some(layout) => Some(layout),
+        None => xrandr_desktop_layout().await,
+    }
+}
+
+/// The layout from the desktop's own interfaces, without RandR. On Wayland
+/// an X client such as xrandr can make the compositor start Xwayland.
+pub(crate) async fn compositor_desktop_layout() -> Option<Vec<LogicalMonitor>> {
     if env_token_contains("XDG_CURRENT_DESKTOP", "gnome") {
         if let Some(layout) = crate::windowing::backends::gnome::extension_monitor_layout()
             .await
@@ -359,7 +444,20 @@ async fn logical_desktop_layout() -> Option<Vec<LogicalMonitor>> {
             }
         }
     }
+    if env_token_contains("XDG_CURRENT_DESKTOP", "niri") {
+        if let Some(layout) = crate::windowing::backends::niri::monitor_layout().await {
+            return Some(layout);
+        }
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Some(layout) = crate::wlr_outputs::wlr_output_layout().await {
+            return Some(layout);
+        }
+    }
+    None
+}
 
+async fn xrandr_desktop_layout() -> Option<Vec<LogicalMonitor>> {
     let mut command = Command::new("xrandr");
     command.arg("--listactivemonitors");
     let output = command_runner::output(command, "query XRandR monitor layout")
@@ -472,11 +570,18 @@ fn parse_kscreen_monitor_layout(json: &[u8]) -> Option<Vec<LogicalMonitor>> {
     (!layout.is_empty()).then_some(layout)
 }
 
+/// One `get_outputs` entry. Sway sends disabled outputs with `"scale": null`
+/// and a zero rect, and non-desktop outputs (VR headsets) without `active`,
+/// `rect` or `scale`, so every field is optional and only active desktop
+/// outputs are read.
 #[derive(serde::Deserialize)]
 struct SwayOutput {
+    #[serde(default)]
     active: bool,
-    rect: SwayRect,
-    scale: f64,
+    #[serde(default)]
+    non_desktop: bool,
+    rect: Option<SwayRect>,
+    scale: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -487,23 +592,23 @@ struct SwayRect {
     height: i32,
 }
 
-fn parse_sway_monitor_layout(json: &[u8]) -> Option<Vec<LogicalMonitor>> {
+pub(crate) fn parse_sway_monitor_layout(json: &[u8]) -> Option<Vec<LogicalMonitor>> {
     let outputs: Vec<SwayOutput> = serde_json::from_slice(json).ok()?;
     let layout = outputs
         .into_iter()
-        .filter(|output| output.active)
+        .filter(|output| output.active && !output.non_desktop)
         .map(|output| {
-            (output.scale.is_finite()
-                && output.scale > 0.0
-                && output.rect.width > 0
-                && output.rect.height > 0)
-                .then_some(LogicalMonitor {
-                    x: output.rect.x,
-                    y: output.rect.y,
-                    width: output.rect.width,
-                    height: output.rect.height,
-                    scale: output.scale,
-                })
+            let rect = output.rect?;
+            let scale = output.scale?;
+            (scale.is_finite() && scale > 0.0 && rect.width > 0 && rect.height > 0).then_some(
+                LogicalMonitor {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                    scale,
+                },
+            )
         })
         .collect::<Option<Vec<_>>>()?;
     (!layout.is_empty()).then_some(layout)
@@ -563,12 +668,13 @@ pub fn keysyms_for_text(text: &str) -> Result<Vec<i32>> {
         .collect()
 }
 
-pub async fn click(
+pub(crate) async fn click(
     session: &PortalPointerSession,
     x: i32,
     y: i32,
     button: PointerButton,
     click_count: u32,
+    operation_guard: InputOperationGuard,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
@@ -578,7 +684,7 @@ pub async fn click(
         session.streams.clone(),
     )
     .await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard);
+    let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
     let (stream_id, x, y) = session.map_absolute_point(x, y)?;
     notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
     for _ in 0..click_count.max(1) {
@@ -633,7 +739,8 @@ pub async fn scroll(
 /// Wayland axis signs for `NotifyPointerAxisDiscrete`: negative means up/left,
 /// positive means down/right. Mutter converts these signs directly to scroll
 /// directions, and KDE's discrete portal path forwards them unchanged. The
-/// signs therefore differ from ydotool's `REL_WHEEL` convention.
+/// vertical sign is therefore the opposite of `REL_WHEEL`, while the
+/// horizontal one matches `REL_HWHEEL`.
 ///
 /// `COMPUTER_USE_LINUX_PORTAL_SCROLL_INVERT=1` explicitly reverses only vertical
 /// scrolling. It is not needed for either GNOME or KDE Plasma by default.
@@ -696,12 +803,13 @@ pub(crate) fn portal_scroll_axis_steps(
     (axis, signed)
 }
 
-pub async fn drag(
+pub(crate) async fn drag(
     session: &PortalPointerSession,
     start_x: i32,
     start_y: i32,
     end_x: i32,
     end_y: i32,
+    operation_guard: InputOperationGuard,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
@@ -711,7 +819,7 @@ pub async fn drag(
         session.streams.clone(),
     )
     .await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard);
+    let mut release_guard = PointerReleaseGuard::new(session, input_guard, operation_guard);
     let start = (start_x, start_y);
     let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
     // Endpoints must be shared. Intermediate motion may cross a monitor gap;
@@ -755,14 +863,15 @@ pub async fn drag(
     Ok(())
 }
 
-pub async fn type_text_with_keysyms(
+pub(crate) async fn type_text_with_keysyms(
     session: &PortalKeyboardSession,
     keysyms: &[i32],
+    operation_guard: InputOperationGuard,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
+    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
     for keysym in keysyms {
         release_guard.push(PortalKey::Keysym(*keysym));
         notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
@@ -774,27 +883,35 @@ pub async fn type_text_with_keysyms(
     Ok(())
 }
 
-pub async fn press_keycode_chord(
+pub(crate) async fn press_keycode_chord(
     session: &PortalKeyboardSession,
     modifiers: &[i32],
     keycode: i32,
+    operation_guard: InputOperationGuard,
 ) -> Result<()> {
     let modifiers: Vec<PortalKey> = modifiers.iter().copied().map(PortalKey::Keycode).collect();
-    press_key_chord(session, &modifiers, PortalKey::Keycode(keycode)).await
+    press_key_chord(
+        session,
+        &modifiers,
+        PortalKey::Keycode(keycode),
+        operation_guard,
+    )
+    .await
 }
 
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
-pub async fn press_key_chord(
+pub(crate) async fn press_key_chord(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,
+    operation_guard: InputOperationGuard,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = input_proxy(&session.connection, session.ei.clone(), Vec::new()).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
+    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, operation_guard);
     for modifier in modifiers {
         release_guard.push(*modifier);
         notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_PRESSED).await?;
@@ -812,13 +929,18 @@ pub async fn press_key_chord(
 }
 
 impl PointerReleaseGuard {
-    fn new(session: &PortalPointerSession, input_guard: OwnedMutexGuard<()>) -> Self {
+    fn new(
+        session: &PortalPointerSession,
+        input_guard: OwnedMutexGuard<()>,
+        operation_guard: InputOperationGuard,
+    ) -> Self {
         Self {
             ei: session.ei.clone(),
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             button: None,
             input_guard: Some(input_guard),
+            operation_guard: Some(operation_guard),
             valid: Arc::clone(&session.valid),
         }
     }
@@ -835,6 +957,7 @@ impl PointerReleaseGuard {
 impl Drop for PointerReleaseGuard {
     fn drop(&mut self) {
         let input_guard = self.input_guard.take();
+        let operation_guard = self.operation_guard.take();
         let Some(button) = self.button else {
             return;
         };
@@ -842,39 +965,41 @@ impl Drop for PointerReleaseGuard {
         let connection = self.connection.clone();
         let ei = self.ei.clone();
         let session_handle = self.session_handle.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
-                        let _ = notify_pointer_button(
-                            &proxy,
-                            &session_handle,
-                            button,
-                            POINTER_BUTTON_RELEASED,
-                        )
-                        .await;
-                    }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
-                drop(input_guard);
-            });
-        }
+        spawn_release_cleanup(input_guard, operation_guard, async move {
+            let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
+                if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
+                    let _ = notify_pointer_button(
+                        &proxy,
+                        &session_handle,
+                        button,
+                        POINTER_BUTTON_RELEASED,
+                    )
+                    .await;
+                }
+            })
+            .await;
+            let _ = tokio::time::timeout(
+                RELEASE_TIMEOUT,
+                close_portal_session(&connection, &session_handle),
+            )
+            .await;
+        });
     }
 }
 
 impl KeyboardReleaseGuard {
-    fn new(session: &PortalKeyboardSession, input_guard: OwnedMutexGuard<()>) -> Self {
+    fn new(
+        session: &PortalKeyboardSession,
+        input_guard: OwnedMutexGuard<()>,
+        operation_guard: InputOperationGuard,
+    ) -> Self {
         Self {
             ei: session.ei.clone(),
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             pressed: Vec::new(),
             input_guard: Some(input_guard),
+            operation_guard: Some(operation_guard),
             valid: Arc::clone(&session.valid),
         }
     }
@@ -924,6 +1049,7 @@ impl Drop for PortalSessionCleanup {
 impl Drop for KeyboardReleaseGuard {
     fn drop(&mut self) {
         let input_guard = self.input_guard.take();
+        let operation_guard = self.operation_guard.take();
         if self.pressed.is_empty() {
             return;
         }
@@ -932,25 +1058,38 @@ impl Drop for KeyboardReleaseGuard {
         let ei = self.ei.clone();
         let session_handle = self.session_handle.clone();
         let pressed = std::mem::take(&mut self.pressed);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
-                        for key in pressed.into_iter().rev() {
-                            let _ = notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED)
-                                .await;
-                        }
+        spawn_release_cleanup(input_guard, operation_guard, async move {
+            let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
+                if let Ok(proxy) = input_proxy(&connection, ei, Vec::new()).await {
+                    for key in pressed.into_iter().rev() {
+                        let _ =
+                            notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED).await;
                     }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
-                drop(input_guard);
-            });
-        }
+                }
+            })
+            .await;
+            let _ = tokio::time::timeout(
+                RELEASE_TIMEOUT,
+                close_portal_session(&connection, &session_handle),
+            )
+            .await;
+        });
+    }
+}
+
+fn spawn_release_cleanup<F>(
+    input_guard: Option<OwnedMutexGuard<()>>,
+    operation_guard: Option<InputOperationGuard>,
+    cleanup: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            cleanup.await;
+            drop(input_guard);
+            drop(operation_guard);
+        });
     }
 }
 
@@ -991,6 +1130,11 @@ impl PortalPointerSession {
             bail!("desktop monitor layout changed after the remote desktop portal session started");
         }
         Ok(())
+    }
+
+    /// The monitor layout the session checks every point against.
+    pub(crate) fn monitor_layout(&self) -> Option<&[LogicalMonitor]> {
+        self.desktop_layout.as_deref()
     }
 
     pub(crate) fn logical_point_from_capture(
@@ -1435,6 +1579,60 @@ async fn remote_desktop_interface_version(connection: &Connection) -> Result<u32
         .await
         .context("RemoteDesktop version property timed out")?
         .context("RemoteDesktop version property failed")
+}
+
+/// Whether the session bus positively has no RemoteDesktop portal.
+pub(crate) async fn remote_desktop_portal_missing() -> bool {
+    hydrate_session_bus_env();
+    let Ok(address) = zbus::Address::session() else {
+        return false;
+    };
+    remote_desktop_portal_missing_at(address).await
+}
+
+/// Only an answer from a running bus proves absence: the bus reports that no
+/// portal service is installed, or the portal object does not export the
+/// interface (xdg-desktop-portal-wlr implements only Screenshot and
+/// ScreenCast). A bus socket that is missing or refuses connections may
+/// belong to a bus that has not started yet or is restarting, and a timeout
+/// may be a slow portal. Those keep the portal path, which reports its own
+/// error.
+async fn remote_desktop_portal_missing_at(address: zbus::Address) -> bool {
+    let connect = async { zbus::connection::Builder::address(address)?.build().await };
+    let Ok(Ok(connection)) = tokio::time::timeout(PORTAL_CALL_TIMEOUT, connect).await else {
+        return false;
+    };
+    let reply = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        connection.call_method(
+            Some(PORTAL_DESKTOP_SERVICE),
+            PORTAL_DESKTOP_PATH,
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        ),
+    )
+    .await;
+    match reply {
+        Ok(Ok(message)) => message
+            .body()
+            .deserialize::<String>()
+            .is_ok_and(|xml| lacks_interface(&xml, PORTAL_REMOTE_DESKTOP_INTERFACE)),
+        Ok(Err(zbus::Error::MethodError(name, _, _))) => {
+            name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+        }
+        _ => false,
+    }
+}
+
+/// True only for introspection that parses and does not list `interface`.
+fn lacks_interface(introspection: &str, interface: &str) -> bool {
+    zbus_xml::Node::try_from(introspection).is_ok_and(|node| {
+        !node
+            .interfaces()
+            .iter()
+            .any(|item| item.name().as_str() == interface)
+    })
 }
 
 async fn claim_restore_permit(
@@ -1919,12 +2117,20 @@ async fn input_proxy(
     })
 }
 
-async fn cosmic_eis_input(
+async fn portal_eis_input(
     connection: &Connection,
     session: &OwnedObjectPath,
     kind: DeviceKind,
+    try_gnome_pointer: bool,
 ) -> Result<Option<EiInput>> {
-    if !env_token_contains("XDG_CURRENT_DESKTOP", "cosmic") {
+    // GNOME's legacy absolute-motion path scales stream coordinates, but the
+    // portal validates against logical stream sizes first (#330). EIS uses
+    // negotiated logical regions and reaches the whole fractional-scale output.
+    // Keep GNOME keyboard sessions on D-Bus: older EIS peers lack text devices.
+    let gnome_pointer = try_gnome_pointer
+        && matches!(kind, DeviceKind::Pointer)
+        && env_token_contains("XDG_CURRENT_DESKTOP", "gnome");
+    if !env_token_contains("XDG_CURRENT_DESKTOP", "cosmic") && !gnome_pointer {
         return Ok(None);
     }
     let proxy = remote_desktop_proxy(connection).await?;
@@ -1941,10 +2147,15 @@ async fn cosmic_eis_input(
             if matches!(
                 name.as_str(),
                 "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.NotSupported"
                     | "org.freedesktop.portal.Error.NotSupported"
             ) =>
         {
             return Ok(None)
+        }
+        Err(zbus::Error::MethodError(_, _, _)) if gnome_pointer => {
+            // A definitive rejection leaves the approved session on D-Bus.
+            return Ok(None);
         }
         Err(error) => {
             return Err(error).context("RemoteDesktop ConnectToEIS failed; no input was sent")
@@ -2316,6 +2527,9 @@ fn request_token(prefix: &str) -> String {
 }
 
 #[cfg(test)]
+mod eis_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -2517,6 +2731,26 @@ mod tests {
             (layout[0].x, layout[0].y, layout[0].width, layout[0].height),
             (0, 0, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn sway_layout_skips_disabled_and_non_desktop_outputs() {
+        // HEADLESS-2 is from Sway 1.11 `get_outputs` after `output HEADLESS-2
+        // disable`, trimmed; DP-3 is the non-desktop shape Sway sends.
+        let layout = parse_sway_monitor_layout(
+            br#"[
+                {"name":"HEADLESS-1","type":"output","active":true,"non_desktop":false,
+                 "scale":1.5,"rect":{"x":0,"y":0,"width":1280,"height":720}},
+                {"name":"HEADLESS-2","type":"output","active":false,"non_desktop":false,
+                 "power":false,"primary":false,"scale":null,
+                 "rect":{"x":0,"y":0,"width":0,"height":0}},
+                {"name":"DP-3","type":"output","make":"Valve","model":"Index",
+                 "serial":"0","non_desktop":true}
+            ]"#,
+        )
+        .expect("disabled and non-desktop outputs are skipped");
+        assert_eq!(layout.len(), 1);
+        assert_eq!((layout[0].width, layout[0].scale), (1280, 1.5));
     }
 
     #[test]
@@ -2885,6 +3119,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn release_cleanup_retains_portal_and_cross_backend_guards() {
+        let portal_lock = Arc::new(AsyncMutex::new(()));
+        let operation_lock = Arc::new(AsyncMutex::new(()));
+        let portal_guard = Arc::clone(&portal_lock).lock_owned().await;
+        let operation_guard =
+            InputOperationGuard::new(Arc::clone(&operation_lock).lock_owned().await);
+        let caller_operation_guard = operation_guard.clone();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+
+        spawn_release_cleanup(Some(portal_guard), Some(operation_guard), async move {
+            let _ = finish_rx.await;
+            let _ = finished_tx.send(());
+        });
+
+        assert!(portal_lock.try_lock().is_err());
+        assert!(operation_lock.try_lock().is_err());
+        finish_tx.send(()).expect("release cleanup stopped early");
+        tokio::time::timeout(Duration::from_secs(1), finished_rx)
+            .await
+            .expect("release cleanup did not finish")
+            .expect("release cleanup dropped its completion marker");
+        tokio::task::yield_now().await;
+        assert!(portal_lock.try_lock().is_ok());
+        assert!(operation_lock.try_lock().is_err());
+        drop(caller_operation_guard);
+        assert!(operation_lock.try_lock().is_ok());
+    }
+
     #[test]
     fn scaled_gnome_stream_gets_physical_coordinates() {
         // Issue #169: 1920x1200 at 125 % is a 1536x960 logical monitor. mutter
@@ -3001,6 +3265,79 @@ mod tests {
         assert!(!acceptable_restore_token(
             &"a".repeat(RESTORE_TOKEN_MAX_LEN + 1)
         ));
+    }
+
+    #[tokio::test]
+    async fn only_a_running_bus_can_report_the_remote_desktop_portal_missing() {
+        struct ScreenCastOnly;
+        #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
+        impl ScreenCastOnly {}
+        struct RemoteDesktop;
+        #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+        impl RemoteDesktop {}
+
+        let dir = TempState::with_bus();
+        let socket = dir.path.join("bus");
+        let address = format!("unix:path={}", socket.display());
+        let probe = || remote_desktop_portal_missing_at(address.parse().unwrap());
+        // No service directories, so the bus cannot activate an installed portal.
+        let config = dir.path.join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>{address}</listen>\
+                 <policy context=\"default\"><allow send_destination=\"*\"/>\
+                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>"
+            ),
+        )
+        .unwrap();
+
+        assert!(!probe().await, "a bus that has not started yet");
+
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut bus = Bus(std::process::Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start private dbus-daemon"));
+        let mut printed = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(bus.0.stdout.take().unwrap()),
+            &mut printed,
+        )
+        .unwrap();
+        assert!(probe().await, "no portal service on a running bus");
+
+        let portal = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(PORTAL_DESKTOP_SERVICE)
+            .unwrap()
+            .serve_at(PORTAL_DESKTOP_PATH, ScreenCastOnly)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(probe().await, "a portal without RemoteDesktop");
+
+        portal
+            .object_server()
+            .at(PORTAL_DESKTOP_PATH, RemoteDesktop)
+            .await
+            .unwrap();
+        assert!(!probe().await, "a portal with RemoteDesktop");
+
+        drop(bus);
+        assert!(socket.exists());
+        assert!(!probe().await, "a bus socket that refuses connections");
+
+        assert!(!lacks_interface("not xml", PORTAL_REMOTE_DESKTOP_INTERFACE));
     }
 
     #[test]
@@ -3234,9 +3571,18 @@ mod tests {
 
     impl TempState {
         fn new() -> Self {
+            Self::create(|name| std::env::temp_dir().join(name))
+        }
+
+        /// A state dir that also holds a private bus's `bus` socket.
+        fn with_bus() -> Self {
+            Self::create(|name| crate::test_sockets::bus_fixture(name, "bus"))
+        }
+
+        fn create(place: impl FnOnce(&str) -> PathBuf) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = place(&format!(
                 "cul-rd-persist-{}-{}-{nonce}",
                 std::process::id(),
                 std::time::SystemTime::now()

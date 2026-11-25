@@ -2,7 +2,7 @@ use crate::diagnostics::hydrate_session_bus_env;
 use crate::remote_desktop::LogicalMonitor;
 use crate::terminal::enrich_terminal_windows;
 use crate::windowing::registry::BackendProbe;
-use crate::windowing::types::{WindowBounds, WindowInfo};
+use crate::windowing::types::{WindowBounds, WindowInfo, MAX_WINDOW_ID};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -53,6 +53,66 @@ pub async fn list_windows() -> Result<Vec<WindowInfo>> {
     let json = call_kwin_window_script().await?;
     let mut windows = parse_kwin_windows(&json)?;
     enrich_terminal_windows(&mut windows);
+    Ok(windows)
+}
+
+/// The windows on the desktop and activity the user sees, bottom to top in
+/// KWin's stacking order, with docks, popups and notifications: whatever can
+/// cover a point. The desktop window and minimized or hidden windows are left
+/// out. workspace is None for a window KWin places on the current desktop and
+/// activity, and Some(-1) where it did not say.
+pub(crate) async fn windows_stacked() -> Result<Vec<WindowInfo>> {
+    parse_kwin_windows_stacked(&call_kwin_window_script().await?)
+}
+
+/// Named logical outputs, in KWin's order.
+pub(crate) async fn named_outputs() -> Result<Vec<(String, LogicalMonitor)>> {
+    let json = call_kwin_window_script().await?;
+    let names = KwinElementClickSnapshot::from_json(&json)?
+        .outputs
+        .into_iter()
+        .map(|output| output.name)
+        .collect::<Vec<_>>();
+    Ok(names.into_iter().zip(kwin_output_layout(&json)?).collect())
+}
+
+fn parse_kwin_windows_stacked(json: &str) -> Result<Vec<WindowInfo>> {
+    let snapshot = parse_kwin_snapshot(json)?;
+    let order = snapshot
+        .stacking
+        .context("KWin did not expose its stacking order")?;
+    let mut raw: std::collections::HashMap<String, KwinRawWindow> = snapshot
+        .windows
+        .into_iter()
+        .filter_map(|window| Some((window.kwin_uuid()?, window)))
+        .collect();
+    let flag = |value: &Option<serde_json::Value>| json_value_as_bool(value.as_ref());
+    let mut windows = Vec::new();
+    for uuid in order
+        .iter()
+        .filter_map(|uuid| normalize_kwin_uuid(uuid.as_deref()?))
+    {
+        let Some(window) = raw.remove(&uuid) else {
+            continue;
+        };
+        if flag(&window.desktop_window) == Some(true)
+            || flag(&window.minimized) == Some(true)
+            || flag(&window.hidden) == Some(true)
+            || flag(&window.on_current_desktop) == Some(false)
+            || flag(&window.on_current_activity) == Some(false)
+        {
+            continue;
+        }
+        // A window whose desktop or activity KWin did not say still covers
+        // what is below it, but is no target.
+        let unknown = flag(&window.on_current_desktop).is_none()
+            || flag(&window.on_current_activity).is_none();
+        let Ok(mut info) = WindowInfo::try_from(window) else {
+            continue;
+        };
+        info.workspace = unknown.then_some(-1);
+        windows.push(info);
+    }
     Ok(windows)
 }
 
@@ -459,14 +519,7 @@ impl KwinWindowCallback {
 
 fn temporary_kwin_plugin_name() -> Result<String> {
     let pid = std::process::id();
-    // Stable equivalent of `AtomicU64::try_update(.., checked_add)`. `fetch_add`
-    // returns the previous value and `checked_add` on it reproduces exactly the
-    // overflow condition the closure existed to detect, using stable primitives
-    // only. `try_update` was the sole unstable-library usage in this crate.
-    let previous = KWIN_PLUGIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let sequence = previous
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("temporary KWin plugin sequence exhausted"))?;
+    let sequence = next_kwin_plugin_sequence(&KWIN_PLUGIN_SEQUENCE)?;
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| {
         anyhow::anyhow!("failed to generate temporary KWin plugin nonce: {error}")
@@ -478,6 +531,22 @@ fn temporary_kwin_plugin_name() -> Result<String> {
     Ok(format!(
         "computer_use_linux_kwin_window_query_{pid}_{sequence}_{nonce}"
     ))
+}
+
+/// Take the next plugin sequence number. An exhausted counter stays at
+/// `u64::MAX` and every later call fails, where `fetch_add` would wrap it to
+/// 0 and hand out used numbers again.
+fn next_kwin_plugin_sequence(counter: &AtomicU64) -> Result<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("temporary KWin plugin sequence exhausted"))?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 fn write_kwin_window_script(
@@ -704,6 +773,26 @@ fn kwin_window_script_source(
         return [];
     }}
 
+    function onCurrentActivity(window) {{
+        try {{
+            var activities = window.activities;
+            if (activities === null || activities === undefined) {{
+                return null;
+            }}
+            if (activities.length === 0) {{
+                return true;
+            }}
+            var current = workspace.currentActivity;
+            // "" when no activity manager runs.
+            if (typeof current !== "string" || current === "") {{
+                return null;
+            }}
+            return Array.prototype.indexOf.call(activities, current) >= 0;
+        }} catch (error) {{
+            return null;
+        }}
+    }}
+
     var activeWindow = null;
     try {{
         activeWindow = "activeWindow" in workspace ? workspace.activeWindow : workspace.activeClient;
@@ -729,6 +818,8 @@ fn kwin_window_script_source(
             workspace: firstDesktop(window),
             minimized: read(window, "minimized"),
             onCurrentDesktop: onCurrentDesktop(window),
+            onCurrentActivity: onCurrentActivity(window),
+            hidden: read(window, "hidden"),
             active: read(window, "active") || window === activeWindow,
             clientType: clientType(window),
             normalWindow: read(window, "normalWindow"),
@@ -746,12 +837,25 @@ fn kwin_window_script_source(
         }};
     }});
 
+    function stackingOrder() {{
+        try {{
+            var order = workspace.stackingOrder;
+            if (order && typeof order.length === "number") {{
+                return Array.prototype.map.call(order, function(window) {{
+                    return read(window, "uuid") || read(window, "internalId");
+                }});
+            }}
+        }} catch (error) {{}}
+        return null;
+    }}
+
     callDBus(serviceName, objectPath, iface, "ReceiveWindows", JSON.stringify({{
         backend: "kwin",
         pluginName: pluginName,
         desktopGeometry: workspaceGeometry(),
         outputs: activeOutputs(),
-        windows: windows
+        windows: windows,
+        stacking: stackingOrder()
     }}));
 }})();
 "#
@@ -1001,6 +1105,9 @@ struct KwinWindowSnapshot {
     #[serde(default)]
     outputs: Vec<KwinRawOutput>,
     windows: Vec<KwinRawWindow>,
+    /// Window uuids bottom to top.
+    #[serde(default)]
+    stacking: Option<Vec<Option<String>>>,
 }
 
 impl KwinWindowSnapshot {
@@ -1060,6 +1167,10 @@ struct KwinRawWindow {
     workspace: Option<serde_json::Value>,
     minimized: Option<serde_json::Value>,
     on_current_desktop: Option<serde_json::Value>,
+    #[serde(default)]
+    on_current_activity: Option<serde_json::Value>,
+    #[serde(default)]
+    hidden: Option<serde_json::Value>,
     active: Option<serde_json::Value>,
     client_type: Option<String>,
     normal_window: Option<serde_json::Value>,
@@ -1589,6 +1700,12 @@ impl TryFrom<KwinRawWindow> for WindowInfo {
 
 fn kwin_window_id_from_uuid(uuid: &str) -> u64 {
     let normalized = normalize_kwin_uuid(uuid).unwrap_or_else(|| uuid.trim().to_ascii_lowercase());
+    // Keep the FNV-1a hash within 53 bits so JavaScript MCP clients, which
+    // parse JSON numbers as doubles, can pass the ID back unchanged.
+    kwin_uuid_hash(&normalized) & MAX_WINDOW_ID
+}
+
+fn kwin_uuid_hash(normalized: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in normalized.as_bytes() {
         hash ^= u64::from(*byte);
@@ -1815,6 +1932,40 @@ mod adapter_tests {
         assert_eq!(
             kwin_window_id_from_uuid(bare),
             kwin_window_id_from_uuid(braced_upper)
+        );
+    }
+
+    #[test]
+    fn kwin_plugin_sequence_returns_unique_values_and_rejects_overflow() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+
+        assert_eq!(next_kwin_plugin_sequence(&counter).unwrap(), u64::MAX - 1);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(
+            next_kwin_plugin_sequence(&counter).unwrap_err().to_string(),
+            "temporary KWin plugin sequence exhausted"
+        );
+        // An exhausted counter stays exhausted instead of wrapping to 0 and
+        // handing out sequence numbers again.
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert!(next_kwin_plugin_sequence(&counter).is_err());
+    }
+
+    #[test]
+    fn kwin_window_ids_fit_javascript_safe_integers() {
+        // Issue #341: this UUID's full 64-bit hash is above 2^53-1, so the old
+        // ID lost precision in JavaScript clients and could not round-trip.
+        let uuid = "{B4DFACF8-A559-43C9-8B1F-ECD5CFD78359}";
+        let full_hash = kwin_uuid_hash("b4dfacf8-a559-43c9-8b1f-ecd5cfd78359");
+        assert!(full_hash > MAX_WINDOW_ID);
+
+        let window_id = kwin_window_id_from_uuid(uuid);
+        assert!(window_id <= MAX_WINDOW_ID);
+        assert_eq!(window_id as f64 as u64, window_id);
+        assert_eq!(window_id, full_hash & MAX_WINDOW_ID);
+        assert_eq!(
+            kwin_window_id_from_uuid("b4dfacf8-a559-43c9-8b1f-ecd5cfd78359"),
+            window_id
         );
     }
 
@@ -2513,10 +2664,9 @@ mod callback_tests {
 #[cfg(test)]
 mod transaction_tests {
     use super::*;
+    use crate::test_sockets::PrivateBus;
     use std::{
         future::pending,
-        io::{BufRead, BufReader},
-        process::{Child, Command, Stdio},
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc, Mutex,
@@ -2564,44 +2714,12 @@ mod transaction_tests {
         }
     }
 
-    struct TestSessionBus {
-        child: Child,
-        address: String,
-    }
-
-    impl TestSessionBus {
-        fn start() -> Self {
-            let mut child = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("start private dbus-daemon");
-            let mut address = String::new();
-            BufReader::new(child.stdout.take().expect("private bus stdout"))
-                .read_line(&mut address)
-                .expect("read private bus address");
-            assert!(!address.trim().is_empty(), "private bus emitted no address");
-            Self {
-                child,
-                address: address.trim().to_string(),
-            }
-        }
-    }
-
-    impl Drop for TestSessionBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
     async fn assert_transaction_timeout_cleans_up(behavior: FakeKwinBehavior) {
-        let bus = TestSessionBus::start();
+        let bus = PrivateBus::start("cul-kwin-bus");
         let load_calls = Arc::new(AtomicUsize::new(0));
         let start_calls = Arc::new(AtomicUsize::new(0));
         let unload_calls = Arc::new(AtomicUsize::new(0));
-        let service_connection = zbus::connection::Builder::address(bus.address.as_str())
+        let service_connection = zbus::connection::Builder::address(bus.address())
             .unwrap()
             .name(KWIN_SCRIPTING_SERVICE)
             .unwrap()
@@ -2618,7 +2736,7 @@ mod transaction_tests {
             .build()
             .await
             .unwrap();
-        let client_connection = zbus::connection::Builder::address(bus.address.as_str())
+        let client_connection = zbus::connection::Builder::address(bus.address())
             .unwrap()
             .build()
             .await
@@ -2678,11 +2796,11 @@ mod transaction_tests {
 
     #[tokio::test]
     async fn duplicate_callback_path_fails_without_disturbing_its_owner() {
-        let bus = TestSessionBus::start();
+        let bus = PrivateBus::start("cul-kwin-bus");
         let load_calls = Arc::new(AtomicUsize::new(0));
         let start_calls = Arc::new(AtomicUsize::new(0));
         let unload_calls = Arc::new(AtomicUsize::new(0));
-        let service_connection = zbus::connection::Builder::address(bus.address.as_str())
+        let service_connection = zbus::connection::Builder::address(bus.address())
             .unwrap()
             .name(KWIN_SCRIPTING_SERVICE)
             .unwrap()
@@ -2699,7 +2817,7 @@ mod transaction_tests {
             .build()
             .await
             .unwrap();
-        let client_connection = zbus::connection::Builder::address(bus.address.as_str())
+        let client_connection = zbus::connection::Builder::address(bus.address())
             .unwrap()
             .build()
             .await
@@ -2759,5 +2877,75 @@ mod transaction_tests {
         drop(service_connection);
         drop(client_connection);
         drop(bus);
+    }
+}
+
+#[cfg(test)]
+mod pen_stacking_tests {
+    use super::parse_kwin_windows_stacked;
+
+    fn window(uuid: &str, extra: &str) -> String {
+        let mut window = serde_json::json!({
+            "uuid": format!("{{{uuid}}}"), "caption": uuid, "x": 0, "y": 0, "width": 100,
+            "height": 100, "minimized": false, "onCurrentDesktop": true,
+            "onCurrentActivity": true, "hidden": false,
+        });
+        if !extra.is_empty() {
+            let more: serde_json::Value =
+                serde_json::from_str(&format!("{{{}}}", &extra[1..])).unwrap();
+            for (key, value) in more.as_object().unwrap() {
+                window[key] = value.clone();
+            }
+        }
+        window.to_string()
+    }
+
+    #[test]
+    fn the_stacked_list_holds_only_visible_windows_bottom_to_top() {
+        let windows = [
+            window("00000000-0000-0000-0000-000000000001", ""),
+            window("00000000-0000-0000-0000-000000000002", r#","hidden":true"#),
+            window(
+                "00000000-0000-0000-0000-000000000003",
+                r#","onCurrentActivity":false"#,
+            ),
+            window(
+                "00000000-0000-0000-0000-000000000004",
+                r#","onCurrentDesktop":false"#,
+            ),
+            window(
+                "00000000-0000-0000-0000-000000000005",
+                r#","minimized":true"#,
+            ),
+            window(
+                "00000000-0000-0000-0000-000000000006",
+                r#","onCurrentActivity":null"#,
+            ),
+            window(
+                "00000000-0000-0000-0000-000000000007",
+                r#","desktopWindow":true"#,
+            ),
+        ];
+        // Listed in reverse, stacked in order: the stacking order wins.
+        let stacking = (1..=7)
+            .map(|n| format!(r#""{{00000000-0000-0000-0000-00000000000{n}}}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            r#"{{"windows":[{}],"stacking":[{stacking}]}}"#,
+            windows.iter().rev().cloned().collect::<Vec<_>>().join(",")
+        );
+        let stacked = parse_kwin_windows_stacked(&json).unwrap();
+        let titles: Vec<_> = stacked
+            .iter()
+            .map(|window| (window.title.clone().unwrap(), window.workspace))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("00000000-0000-0000-0000-000000000001".to_string(), None),
+                ("00000000-0000-0000-0000-000000000006".to_string(), Some(-1)),
+            ]
+        );
     }
 }
